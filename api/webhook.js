@@ -998,18 +998,23 @@ async function uploadToSet(userId, st, source, emoji, format) {
 }
 
 // Додавання готової наліпки (яку користувач переслав боту)
-async function importSticker(msg, st) {
+async function importSticker(msg, st, quiet = false) {
+  // У тихому режимі помилки не втрачаються, але успіх не дублюється окремим повідомленням
+  const say = (c, t) => {
+    const p = send(c, t);
+    return quiet ? p.then(() => ({ ok: false })) : p;
+  };
   const chatId = msg.chat.id;
   const userId = msg.from.id;
   const sk = msg.sticker;
   const isEmojiPack = st.kind === "emoji";
 
   if (sk.type === "mask") {
-    return send(chatId, "Маскові наліпки бот не підтримує 🙂");
+    return say(chatId, "Маскові наліпки бот не підтримує 🙂");
   }
   const isCustomEmoji = sk.type === "custom_emoji";
   if (!isEmojiPack && isCustomEmoji) {
-    return send(
+    return say(
       chatId,
       "Це кастомне емоджі, а зараз створюється набір наліпок. Для емоджі створи окремий набір: /newemoji"
     );
@@ -1032,7 +1037,7 @@ async function importSticker(msg, st) {
         : format === "static"
         ? "Це нерухоме, а набір анімований."
         : "Це анімоване, а набір для нерухомих.";
-    return send(chatId, `${why}\n${hint}`);
+    return say(chatId, `${why}\n${hint}`);
   }
 
   try {
@@ -1045,7 +1050,7 @@ async function importSticker(msg, st) {
 
     if (!direct) {
       if (format === "animated") {
-        return send(
+        return say(
           chatId,
           "Анімовані (TGS) наліпки не можна перетворити на емоджі. Надішли відео чи GIF або готове кастомне емоджі."
         );
@@ -1068,15 +1073,16 @@ async function importSticker(msg, st) {
 
     const result = await uploadToSet(userId, st, source, sk.emoji || "😀", fmt);
     if (!result.ok) {
-      return send(chatId, `Не вийшло 😕\nПомилка Telegram: ${result.description}`);
+      return say(chatId, `Не вийшло 😕\nПомилка Telegram: ${result.description}`);
     }
-    return send(
+    if (quiet) return { ok: true, added: true };
+    return say(
       chatId,
       `${isEmojiPack ? "Емоджі" : "Наліпку"} додано ✅\n${setLink(st)}\n\nНадсилай ще або натисни /done, щоб завершити.`
     );
   } catch (e) {
     console.error(e);
-    return send(chatId, `Не вийшло 😕\n${e.message}`);
+    return say(chatId, `Не вийшло 😕\n${e.message}`);
   }
 }
 
@@ -1238,6 +1244,40 @@ async function handleGrid(chatId, userId, st, f, variant, emoji, fx, isVid) {
     console.error(e);
     return send(chatId, `Не вийшло 😕\n${e.message}`);
   }
+}
+
+// ---------- Кастомні емоджі, надіслані текстом ----------
+// Коли людина надсилає кастомне емоджі як звичайне повідомлення, Telegram не показує
+// його як наліпку, а лише вкладає в текст позначку. За нею знаходимо справжнє емоджі та його набір.
+async function resolveCustomEmoji(msg) {
+  if (msg.sticker || !Array.isArray(msg.entities)) return [];
+  const ids = [
+    ...new Set(
+      msg.entities
+        .filter((e) => e.type === "custom_emoji" && e.custom_emoji_id)
+        .map((e) => e.custom_emoji_id)
+    ),
+  ].slice(0, 20);
+  if (!ids.length) return [];
+  const r = await tg("getCustomEmojiStickers", { custom_emoji_ids: ids });
+  if (!r.ok || !Array.isArray(r.result)) return [];
+  return ids
+    .map((id) => r.result.find((s) => s.custom_emoji_id === id))
+    .filter(Boolean);
+}
+
+// Кілька емоджі в одному повідомленні додаємо в набір усі разом
+async function importMany(msg, st, list) {
+  const chatId = msg.chat.id;
+  let added = 0;
+  for (const sk of list) {
+    const r = await importSticker({ ...msg, sticker: sk }, st, true);
+    if (r && r.ok === true && r.added) added++;
+  }
+  return send(
+    chatId,
+    `Додано ${added} із ${list.length} ✅\n${setLink(st)}\n\nНадсилай ще або натисни /done, щоб завершити.`
+  );
 }
 
 // ---------- Головна логіка ----------
@@ -2109,6 +2149,10 @@ async function handleUpdate(update) {
     return send(chatId, "Не знаю такої команди. Спробуй /help");
   }
 
+  // Кастомні емоджі, надіслані текстом, перетворюємо на наліпки (щоб знати їхній набір)
+  const customEmoji = await resolveCustomEmoji(msg);
+  if (customEmoji.length) msg.sticker = customEmoji[0];
+
   const st = await getState(userId);
 
   // Очікуємо назву набору
@@ -2185,6 +2229,11 @@ async function handleUpdate(update) {
 
   // Інструменти для наборів (змінити емоджі, порядок, мініатюра, переміщення, витягнути файл)
   if (TOOL_STEPS.includes(st.step)) return handleToolStep(msg, st, text);
+
+  // Кілька кастомних емоджі в одному повідомленні додаємо всі
+  if (st.step === "ready" && customEmoji.length > 1 && st.kind && st.variant && st.pack_name) {
+    return importMany(msg, st, customEmoji);
+  }
 
   // Готові приймати файли
   if (st.step === "ready" && st.kind && st.variant && st.pack_name) {
