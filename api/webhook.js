@@ -1,5 +1,3 @@
-
-
 const sharp = require("sharp");
 const ffmpegPath = require("ffmpeg-static");
 const { execFile } = require("child_process");
@@ -341,6 +339,7 @@ const HELP_TEXT =
   "/clonepack — скопіювати старий набір, щоб його можна було редагувати\n" +
   "/effects — ефекти: обводка, фон, форма, швидкість, реверс, нарізка та інше\n" +
   "/extract — перетворити наліпку на файл (PNG, GIF, WEBM, TGS)\n" +
+  "/setemoji 😎 — емоджі для всіх нових наліпок поточного набору\n" +
   "/done — завершити набір\n" +
   "/cancel — скасувати\n" +
   "/id — дізнатись свій Telegram ID\n\n" +
@@ -953,7 +952,7 @@ async function uploadToSet(userId, st, source, emoji, format) {
   const inputSticker = {
     sticker: source.fileId || "attach://file0",
     format,
-    emoji_list: [emoji],
+    emoji_list: Array.isArray(emoji) ? emoji : [emoji],
   };
 
   const baseForm = () => {
@@ -1066,7 +1065,7 @@ async function importSticker(msg, st, quiet = false) {
       fmt = format === "video" ? "video" : "static";
     }
 
-    const result = await uploadToSet(userId, st, source, sk.emoji || "😀", fmt);
+    const result = await uploadToSet(userId, st, source, packEmojiOf(st) || sk.emoji || "😀", fmt);
     if (!result.ok) {
       return say(chatId, `Не вийшло 😕\nПомилка Telegram: ${result.description}`);
     }
@@ -1106,7 +1105,7 @@ async function handleMedia(msg, st) {
   }
 
   const found = (msg.caption || "").match(/\p{Extended_Pictographic}/u);
-  const emoji = found ? found[0] : "😀";
+  const emoji = found ? found[0] : packEmojiOf(st) || "😀";
 
   const isVid = variant === "video" || variant === "adaptive_video";
   const fx = fxOf(st);
@@ -1291,6 +1290,7 @@ function packKeyboard(ts) {
         { text: "🖼 Мініатюра", callback_data: `pt:${ts}` },
         { text: "🔎 Ключові слова", callback_data: `pk:${ts}` },
       ],
+      [{ text: "😎 Емоджі для всіх наліпок", callback_data: `pj:${ts}` }],
       [
         { text: "📦 Перемістити елемент", callback_data: `pv:${ts}` },
         { text: "💾 Резервна копія", callback_data: `pb:${ts}` },
@@ -1361,7 +1361,7 @@ async function packAction(action, ts, chatId, userId) {
   if (!row) return send(chatId, "Набір не знайдено 🤷 Відкрий /mypacks ще раз.");
   const link = setLink({ kind: row.kind, pack_name: name });
 
-  if (["pe", "po", "pt", "pk", "pv", "pb", "pdb"].includes(action)) {
+  if (["pe", "po", "pt", "pk", "pv", "pb", "pdb", "pj", "pjc", "pja", "pjn"].includes(action)) {
     return packExtra(action, ts, row, name, chatId, userId);
   }
 
@@ -1384,9 +1384,11 @@ async function packAction(action, ts, chatId, userId) {
       pack_name: name,
       step: "ready",
     });
+    const defE = (parseOpts(await getState(userId)).packEmoji || {})[name];
+    const defLine = defE && defE.length ? `Емоджі для всіх: ${defE.join(" ")}\n` : "";
     return send(
       chatId,
-      `Додаємо в «${row.title}» ✅\n\n` +
+      `Додаємо в «${row.title}» ✅\n${defLine}\n` +
         (WHAT_TO_SEND[`${row.kind}:${variant}`] ||
           "Надсилай файли або пересилай готові наліпки.") +
         "\n\nЩоб закінчити, натисни /done."
@@ -1558,6 +1560,43 @@ async function cloneByName(chatId, userId, setName, opts = {}) {
   return { complete: failed === 0, name };
 }
 
+// ---------- Емоджі для всіх наліпок набору ----------
+// Зберігається в налаштуваннях користувача: opts.packEmoji[назва_набору] = ["😎", ...]
+const packEmojiOf = (st) => {
+  const v = (parseOpts(st).packEmoji || {})[st.pack_name];
+  return Array.isArray(v) && v.length ? v : null;
+};
+
+async function setPackEmoji(userId, packName, list) {
+  return patchOpts(userId, (o) => {
+    o.packEmoji = o.packEmoji || {};
+    if (list && list.length) o.packEmoji[packName] = list;
+    else delete o.packEmoji[packName];
+    return o;
+  });
+}
+
+const SKIP_EMOJI_KB = {
+  inline_keyboard: [[{ text: "⏭ Пропустити", callback_data: "de:skip" }]],
+};
+
+function readyText(st) {
+  return (
+    `${WHAT_TO_SEND[`${st.kind}:${st.variant}`]}\n\n` +
+    "Щоб прив'язати своє емоджі до окремого файлу, напиши його в підписі. Краще надсилай файли по одному." +
+    (st.kind === "sticker"
+      ? "\n\nМожна також переслати мені готові наліпки з інших наборів, і я додам їх сюди."
+      : "\n\nМожна також переслати готові кастомні емоджі, і я додам їх сюди.")
+  );
+}
+
+async function skipDefEmoji(chatId, userId) {
+  const st = await getState(userId);
+  if (st.step !== "defemoji") return;
+  await saveState(userId, { step: "ready" });
+  return send(chatId, "Добре, без спільного емоджі.\n\n" + readyText(st));
+}
+
 // ---------- Меню ефектів ----------
 const FX_SPEEDS = [0.5, 1, 1.5, 2];
 const FX_STARTS = [0, 1, 2, 3, 5, 10];
@@ -1675,7 +1714,7 @@ async function handleFx(cq, key) {
 const stickerFormat = (sk) => (sk.is_video ? "video" : sk.is_animated ? "animated" : "static");
 const TOOL_STEPS = [
   "emoji_pick", "emoji_set", "pos_pick", "pos_set", "kw_pick", "kw_set",
-  "move_pick", "move_target", "thumb", "extract",
+  "move_pick", "move_target", "thumb", "extract", "setemoji",
 ];
 const PICK_NEXT = {
   emoji_pick: "emoji_set",
@@ -1718,6 +1757,46 @@ async function packExtra(action, ts, row, name, chatId, userId) {
       chatId,
       `Надішли картинку, наліпку чи відео/GIF для мініатюри набору «${row.title}».\n` +
         "Краще квадратну картинку (мініатюра стане 100×100).\n" + DONE_HINT
+    );
+  }
+  if (action === "pj") {
+    await saveState(userId, { ...base, step: "setemoji" });
+    const cur = packEmojiOf(await getState(userId));
+    return send(
+      chatId,
+      `Надішли емоджі (до 5), яке автоматично прив'язуватиметься до всіх нових наліпок набору «${row.title}».\n` +
+        `Зараз: ${cur ? cur.join(" ") : "не задано"}.\n${DONE_HINT}`,
+      { inline_keyboard: [[{ text: "🧹 Прибрати спільне емоджі", callback_data: `pjc:${ts}` }]] }
+    );
+  }
+  if (action === "pjc") {
+    await setPackEmoji(userId, name, null);
+    return send(chatId, "Спільне емоджі прибрано ✅ Нові наліпки матимуть 😀 або емоджі з підпису.");
+  }
+  if (action === "pjn") {
+    return send(chatId, "Добре, емоджі застосується лише до нових наліпок ✅");
+  }
+  if (action === "pja") {
+    const list = (parseOpts(await getState(userId)).packEmoji || {})[name];
+    if (!list || !list.length) return send(chatId, "Спільне емоджі не задано.");
+    const info = await tg("getStickerSet", { name });
+    if (!info.ok) return send(chatId, `Не вдалося відкрити набір 😕\n${info.description}`);
+    const all = info.result.stickers;
+    await send(chatId, `⏳ Змінюю емоджі в ${all.length} шт...`);
+    const deadline = Date.now() + 45000;
+    let done = 0;
+    let failed = 0;
+    for (const sk of all) {
+      if (Date.now() > deadline) break;
+      const r = await tg("setStickerEmojiList", { sticker: sk.file_id, emoji_list: list });
+      if (r.ok) done++;
+      else failed++;
+    }
+    return send(
+      chatId,
+      `Готово ✅ Оновлено ${done} із ${all.length}.` +
+        (done + failed < all.length ? "\nНе вистачило часу, натисни кнопку ще раз." : "") +
+        (failed ? `\n(${failed} не вдалося)` : "")
     );
   }
   if (action === "pb") {
@@ -1905,6 +1984,25 @@ async function handleToolStep(msg, st, text) {
   }
   if (st.step === "thumb") return setThumb(msg, st);
 
+  if (st.step === "setemoji") {
+    const list = (text.match(EMOJI_RE) || []).slice(0, 5);
+    if (!list.length) return send(chatId, `Надішли емоджі, наприклад 😎.\n${DONE_HINT}`);
+    await setPackEmoji(userId, st.pack_name, list);
+    const ts = tsOf(st.pack_name);
+    return send(
+      chatId,
+      `Готово ✅ Тепер усі нові наліпки цього набору матимуть емоджі ${list.join(" ")}.\nЗастосувати його й до наявних наліпок?`,
+      {
+        inline_keyboard: [
+          [
+            { text: "Так, до всіх", callback_data: `pja:${ts}` },
+            { text: "Ні, лише нові", callback_data: `pjn:${ts}` },
+          ],
+        ],
+      }
+    );
+  }
+
   // Вибір наліпки з набору
   if (PICK_NEXT[st.step]) {
     if (!sk) return send(chatId, `Перешли мені наліпку (або емоджі) з вибраного набору.\n${DONE_HINT}`);
@@ -1980,10 +2078,11 @@ async function handleCallback(cq) {
 
   if (a === "my") return showMyPacks(chatId, userId);
   if (a === "cl") return startClone(chatId, userId);
+  if (a === "de") return skipDefEmoji(chatId, userId);
   if (a === "fx") return handleFx(cq, kind);
   if (a === "ex") return startExtract(chatId, userId);
   if (a === "mt") return moveTo(kind, chatId, userId);
-  if (["pm", "pa", "pr", "px", "pd", "pdy", "pe", "po", "pt", "pk", "pv", "pb", "pdb"].includes(a)) {
+  if (["pm", "pa", "pr", "px", "pd", "pdy", "pe", "po", "pt", "pk", "pv", "pb", "pdb", "pj", "pjc", "pja", "pjn"].includes(a)) {
     return packAction(a, kind, chatId, userId);
   }
 
@@ -2078,6 +2177,22 @@ async function handleUpdate(update) {
     if (cmd === "/clonepack") return startClone(chatId, userId);
     if (cmd === "/effects") return showFx(chatId, userId);
     if (cmd === "/extract") return startExtract(chatId, userId);
+    if (cmd === "/setemoji") {
+      const st0 = await getState(userId);
+      if (!st0.pack_name) {
+        return send(chatId, "Спершу створи набір або відкрий його в /mypacks → ➕ Додати, а тоді постав емоджі.");
+      }
+      if (/\boff\b/i.test(text)) {
+        await setPackEmoji(userId, st0.pack_name, null);
+        return send(chatId, "Спільне емоджі прибрано ✅");
+      }
+      const list = (text.match(EMOJI_RE) || []).slice(0, 5);
+      if (!list.length) {
+        return send(chatId, "Напиши так: /setemoji 😎 (до 5 емоджі).\nПрибрати: /setemoji off");
+      }
+      await setPackEmoji(userId, st0.pack_name, list);
+      return send(chatId, `Готово ✅ Усі нові наліпки в цьому наборі матимуть емоджі ${list.join(" ")}.`);
+    }
     if (cmd === "/cancel") {
       await saveState(userId, { step: null });
       return send(chatId, "Скасовано. Щоб почати знову, натисни /start", MAIN_MENU);
@@ -2159,7 +2274,7 @@ async function handleUpdate(update) {
       return send(chatId, "Назва задовга, максимум 64 символи. Спробуй коротше.");
     }
     const packName = makePackName(Date.now().toString(36), userId);
-    await saveState(userId, { title: text, pack_name: packName, step: "ready" });
+    await saveState(userId, { title: text, pack_name: packName, step: "defemoji" });
     await recordPack({
       pack_name: packName,
       user_id: userId,
@@ -2169,12 +2284,22 @@ async function handleUpdate(update) {
     });
     return send(
       chatId,
-      `Назва: «${text}» ✅\n\n${WHAT_TO_SEND[`${st.kind}:${st.variant}`]}\n\n` +
-        "Щоб прив'язати своє емоджі, напиши його в підписі до файлу. Краще надсилай файли по одному." +
-        (st.kind === "sticker"
-          ? "\n\nМожна також переслати мені готові наліпки з інших наборів, і я додам їх сюди."
-          : "\n\nМожна також переслати готові кастомні емоджі, і я додам їх сюди.")
+      `Назва: «${text}» ✅\n\n` +
+        `Яке емоджі прив'язувати до всіх ${st.kind === "emoji" ? "емоджі" : "наліпок"} цього набору? Надішли його (можна до 5 штук).\n` +
+        "Або натисни «Пропустити»: тоді буде 😀 або те, що напишеш у підписі до файлу.",
+      SKIP_EMOJI_KB
     );
+  }
+
+  // Спільне емоджі для нового набору
+  if (st.step === "defemoji") {
+    const list = (text.match(EMOJI_RE) || []).slice(0, 5);
+    if (!list.length) {
+      return send(chatId, "Надішли емоджі (наприклад 😎) або натисни «Пропустити».", SKIP_EMOJI_KB);
+    }
+    await setPackEmoji(userId, st.pack_name, list);
+    await saveState(userId, { step: "ready" });
+    return send(chatId, `Емоджі для всіх: ${list.join(" ")} ✅\n\n` + readyText(st));
   }
 
   // Перейменування набору
