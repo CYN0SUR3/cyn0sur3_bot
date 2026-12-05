@@ -1,3 +1,10 @@
+// =====================================================================
+// ПРИВАТНИЙ БОТ
+// Доступ мають лише адміністратор (ADMIN_ID) і люди, яких додано
+// командою /adduser. Таблиці в Supabase: users (з колонкою opts), packs, allowed_users.
+// Додатково: ефекти (/effects), нарізка на частини, інструменти для наборів, /extract.
+// =====================================================================
+
 const sharp = require("sharp");
 const ffmpegPath = require("ffmpeg-static");
 const { execFile } = require("child_process");
@@ -276,14 +283,13 @@ const updatePackRow = (name, fields) =>
 // ---------- Кнопки і тексти ----------
 const MAIN_MENU = {
   inline_keyboard: [
-    [{ text: "🖼 Створити стікер-пак", callback_data: "new:sticker" }],
-    [{ text: "😀 Створити емоджі", callback_data: "new:emoji" }],
+    [
+      { text: "🖼 Наліпки", callback_data: "mn:sticker" },
+      { text: "😀 Емоджі", callback_data: "mn:emoji" },
+    ],
     [{ text: "📚 Мої набори", callback_data: "my:list" }],
     [{ text: "📥 Скопіювати старий набір", callback_data: "cl:start" }],
-    [
-      { text: "🎛 Ефекти", callback_data: "fx:menu" },
-      { text: "📤 Витягнути файл", callback_data: "ex:start" },
-    ],
+    [{ text: "📤 Витягнути файл", callback_data: "ex:start" }],
   ],
 };
 
@@ -337,7 +343,8 @@ const HELP_TEXT =
   "/newemoji — створити набір емоджі (адаптивні або звичайні)\n" +
   "/mypacks — мої набори (додати, перейменувати, змінити емоджі й порядок, мініатюра, ключові слова, перемістити, резервна копія, видалити)\n" +
   "/clonepack — скопіювати старий набір, щоб його можна було редагувати\n" +
-  "/effects — ефекти: обводка, фон, форма, швидкість, реверс, нарізка та інше\n" +
+  "/effects — ефекти (окремо для наліпок і для емоджі): обводка, фон, форма, обрізка, нарізка, швидкість та інше\n" +
+  "/stickers, /emojis — меню наліпок і емоджі з ефектами\n" +
   "/extract — перетворити наліпку на файл (PNG, GIF, WEBM, TGS)\n" +
   "/setemoji 😎 — емоджі для всіх нових наліпок поточного набору\n" +
   "/done — завершити набір\n" +
@@ -399,15 +406,26 @@ async function toAdaptive(buf, opts = {}) {
 // ---------- Ефекти для картинок (прості піксельні перетворення) ----------
 const FX_DEFAULT = {
   outline: false,
+  outlineColor: "white",
+  outlineWidth: "mid",
   removeBg: false,
   trim: false,
+  crop: "off",
   shape: "none",
+  scale: 100,
   speed: 1,
   reverse: false,
   start: 0,
   chroma: false,
   grid: "off",
   invert: false,
+};
+
+// Налаштування ефектів окремо для наліпок (fxs) і емоджі (fxe)
+const fxOf = (st, kind) => {
+  const o = parseOpts(st);
+  const k = (kind || st.kind) === "emoji" ? "fxe" : "fxs";
+  return { ...FX_DEFAULT, ...(o[k] || o.fx || {}) };
 };
 
 function parseOpts(st) {
@@ -417,7 +435,6 @@ function parseOpts(st) {
     return {};
   }
 }
-const fxOf = (st) => ({ ...FX_DEFAULT, ...(parseOpts(st).fx || {}) });
 
 // Змінює збережені налаштування (opts) користувача
 async function patchOpts(userId, fn) {
@@ -428,7 +445,8 @@ async function patchOpts(userId, fn) {
   return { opts: next, ok };
 }
 
-const hasImageFx = (fx) => !!(fx.outline || fx.removeBg || fx.trim || fx.shape !== "none");
+const hasImageFx = (fx) =>
+  !!(fx.outline || fx.removeBg || fx.trim || fx.crop !== "off" || fx.shape !== "none" || (fx.scale && fx.scale < 100));
 
 async function hasTransparency(buf) {
   const { data } = await sharp(buf)
@@ -543,43 +561,123 @@ function trimTransparent(img, thr = 10) {
   return { data: out, width: nw, height: nh };
 }
 
-// Форма: коло або заокруглені кути
-function applyShape(img, shape) {
-  let { data, width: w, height: h } = img;
-  if (shape === "circle") {
-    const s = Math.min(w, h);
-    const sq = Buffer.alloc(s * s * 4);
-    const ox = Math.floor((w - s) / 2);
-    const oy = Math.floor((h - s) / 2);
-    for (let y = 0; y < s; y++) {
-      data.copy(sq, y * s * 4, ((oy + y) * w + ox) * 4, ((oy + y) * w + ox + s) * 4);
-    }
-    data = sq; w = s; h = s;
+// Квадратна обрізка по центру
+function squareCrop(img) {
+  const { data, width: w, height: h } = img;
+  const s = Math.min(w, h);
+  if (w === h) return img;
+  const ox = Math.floor((w - s) / 2);
+  const oy = Math.floor((h - s) / 2);
+  const out = Buffer.alloc(s * s * 4);
+  for (let y = 0; y < s; y++) {
+    data.copy(out, y * s * 4, ((oy + y) * w + ox) * 4, ((oy + y) * w + ox + s) * 4);
   }
+  return { data: out, width: s, height: s };
+}
+
+// ---------- Фігури (u, v від -1 до 1) ----------
+function pointInPolygon(poly, u, v) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (yi > v !== yj > v && u < ((xj - xi) * (v - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+const STAR_POLY = Array.from({ length: 10 }, (_, k) => {
+  const a = -Math.PI / 2 + (k * Math.PI) / 5;
+  const r = k % 2 === 0 ? 1 : 0.42;
+  return [r * Math.cos(a), r * Math.sin(a)];
+});
+const HEX_POLY = Array.from({ length: 6 }, (_, k) => {
+  const a = -Math.PI / 2 + (k * Math.PI) / 3;
+  return [Math.cos(a), Math.sin(a)];
+});
+
+const heartIn = (x, y) => (x * x + y * y - 1) ** 3 - x * x * y ** 3 <= 0;
+// Розміри серця рахуємо один раз, щоб воно заповнювало квадрат
+const HEART = (() => {
+  let x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+  for (let x = -2; x <= 2; x += 0.01) {
+    for (let y = -2; y <= 2; y += 0.01) {
+      if (heartIn(x, y)) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  return { cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, s: Math.max(x1 - x0, y1 - y0) / 2 };
+})();
+
+const SHAPE_TEST = {
+  circle: (u, v) => u * u + v * v <= 1,
+  diamond: (u, v) => Math.abs(u) + Math.abs(v) <= 1,
+  heart: (u, v) => heartIn(u * HEART.s + HEART.cx, HEART.cy - v * HEART.s),
+  star: (u, v) => pointInPolygon(STAR_POLY, u, v),
+  hexagon: (u, v) => pointInPolygon(HEX_POLY, u, v),
+};
+
+// Накладає форму на картинку (для всіх, крім заокруглення, картинка має бути квадратною)
+function applyShapeMask(img, shape) {
+  const { data, width: w, height: h } = img;
   const out = Buffer.from(data);
-  const rad = shape === "circle" ? Math.min(w, h) / 2 : Math.max(2, Math.round(Math.min(w, h) * 0.2));
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let dist;
-      if (shape === "circle") {
-        dist = Math.sqrt((x + 0.5 - w / 2) ** 2 + (y + 0.5 - h / 2) ** 2);
-      } else {
+
+  if (shape === "rounded") {
+    const rad = Math.max(2, Math.round(Math.min(w, h) * 0.2));
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
         const dx = Math.max(rad - x - 0.5, x + 0.5 - (w - rad), 0);
         const dy = Math.max(rad - y - 0.5, y + 0.5 - (h - rad), 0);
-        dist = Math.sqrt(dx * dx + dy * dy);
+        const cover = Math.max(0, Math.min(1, rad - Math.sqrt(dx * dx + dy * dy) + 0.5));
+        if (cover < 1) out[(y * w + x) * 4 + 3] = Math.round(out[(y * w + x) * 4 + 3] * cover);
       }
-      const cover = Math.max(0, Math.min(1, rad - dist + 0.5));
-      if (cover < 1) {
+    }
+    return { data: out, width: w, height: h };
+  }
+
+  const test = SHAPE_TEST[shape];
+  if (!test) return img;
+  const S = 3; // згладжування країв: 3×3 точки на піксель
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let hit = 0;
+      for (let sy = 0; sy < S; sy++) {
+        for (let sx = 0; sx < S; sx++) {
+          const u = ((x + (sx + 0.5) / S) / w) * 2 - 1;
+          const v = ((y + (sy + 0.5) / S) / h) * 2 - 1;
+          if (test(u, v)) hit++;
+        }
+      }
+      if (hit < S * S) {
         const i = (y * w + x) * 4;
-        out[i + 3] = Math.round(out[i + 3] * cover);
+        out[i + 3] = Math.round((out[i + 3] * hit) / (S * S));
       }
     }
   }
   return { data: out, width: w, height: h };
 }
 
-// Біла обводка навколо силуету (стиль наліпок)
-function addOutline(img, radius) {
+const OUTLINE_COLORS = {
+  white: [255, 255, 255],
+  black: [0, 0, 0],
+  pink: [255, 105, 180],
+  blue: [30, 144, 255],
+  purple: [148, 0, 211],
+  red: [230, 30, 50],
+  yellow: [255, 214, 10],
+  green: [50, 205, 50],
+};
+const OUTLINE_PAD = {
+  sticker: { thin: 6, mid: 10, thick: 16 },
+  emoji: { thin: 2, mid: 3, thick: 5 },
+};
+
+// Кольорова обводка навколо силуету
+function addOutline(img, radius, color = [255, 255, 255]) {
   const { data, width: w, height: h } = img;
   const offs = [];
   for (let dy = -radius; dy <= radius; dy++) {
@@ -604,11 +702,11 @@ function addOutline(img, radius) {
         }
       }
       if (oa <= a) continue;
-      // оригінал поверх білого шару обводки
+      // оригінал поверх шару обводки
       const A = a + oa * (1 - a / 255);
-      out[i] = Math.round((data[i] * a + 255 * oa * (1 - a / 255)) / A);
-      out[i + 1] = Math.round((data[i + 1] * a + 255 * oa * (1 - a / 255)) / A);
-      out[i + 2] = Math.round((data[i + 2] * a + 255 * oa * (1 - a / 255)) / A);
+      for (let c = 0; c < 3; c++) {
+        out[i + c] = Math.round((data[i + c] * a + color[c] * oa * (1 - a / 255)) / A);
+      }
       out[i + 3] = Math.round(A);
     }
   }
@@ -647,20 +745,24 @@ async function processImageFx(buf, target, fx, isEmoji) {
   let img = { data, width: info.width, height: info.height };
 
   if (fx.removeBg) img = removeSolidBackground(img);
-  if (fx.trim || fx.removeBg) img = trimTransparent(img);
-  if (fx.shape && fx.shape !== "none") img = applyShape(img, fx.shape);
+  const crop = fx.crop === "off" && fx.trim ? "trim" : fx.crop;
+  if (crop === "trim" || fx.removeBg) img = trimTransparent(img);
+  const shape = fx.shape || "none";
+  const rectShape = shape === "none" || shape === "rounded";
+  if (crop === "square" || !rectShape) img = squareCrop(img);
 
-  const pad = fx.outline ? (isEmoji ? 3 : 10) : 0;
-  const box = target - 2 * pad;
+  const pad = fx.outline ? OUTLINE_PAD[isEmoji ? "emoji" : "sticker"][fx.outlineWidth || "mid"] : 0;
+  const scalePct = fx.scale || 100;
+  const box = Math.max(4, Math.round(((target - 2 * pad) * scalePct) / 100));
   const scale = Math.min(box / img.width, box / img.height);
   const nw = Math.max(1, Math.round(img.width * scale));
   const nh = Math.max(1, Math.round(img.height * scale));
   img = await resizeRaw(img, nw, nh);
 
+  if (shape !== "none") img = applyShapeMask(img, shape);
+  if (fx.outline || scalePct < 100 || isEmoji) img = placeCentered(img, target);
   if (fx.outline) {
-    img = addOutline(placeCentered(img, target), pad - 1);
-  } else if (isEmoji) {
-    img = placeCentered(img, target);
+    img = addOutline(img, Math.max(1, pad - 1), OUTLINE_COLORS[fx.outlineColor] || OUTLINE_COLORS.white);
   }
 
   return sharp(img.data, {
@@ -1189,7 +1291,8 @@ async function handleGrid(chatId, userId, st, f, variant, emoji, fx, isVid) {
       "Для відео нарізка можлива максимум 3×3, щоб не перевантажувати сервер. Зміни розмір у /effects."
     );
   }
-  await send(chatId, `⏳ Нарізаю на ${total} частин...`);
+  const word = total % 10 === 1 && total % 100 !== 11 ? "частину" : total % 10 >= 2 && total % 10 <= 4 && (total % 100 < 12 || total % 100 > 14) ? "частини" : "частин";
+  await send(chatId, `⏳ Нарізаю на ${total} ${word}...`);
 
   try {
     const buf = await downloadFile(f.file_id);
@@ -1597,117 +1700,358 @@ async function skipDefEmoji(chatId, userId) {
   return send(chatId, "Добре, без спільного емоджі.\n\n" + readyText(st));
 }
 
-// ---------- Меню ефектів ----------
+// ---------- Меню ефектів: окремо для наліпок і для емоджі ----------
+const KINDS = { s: "sticker", e: "emoji" };
+const SHAPE_LABEL = {
+  none: "звичайна",
+  rounded: "заокруглена",
+  circle: "коло",
+  heart: "серце",
+  star: "зірка",
+  diamond: "ромб",
+  hexagon: "шестикутник",
+};
+const SHAPE_ICON = {
+  none: "▫️",
+  rounded: "⬜",
+  circle: "⚪",
+  heart: "❤️",
+  star: "⭐",
+  diamond: "🔷",
+  hexagon: "⬡",
+};
+const COLOR_INFO = {
+  white: ["⚪", "білий"],
+  black: ["⚫", "чорний"],
+  pink: ["🩷", "рожевий"],
+  blue: ["🔵", "синій"],
+  purple: ["🟣", "фіолетовий"],
+  red: ["🔴", "червоний"],
+  yellow: ["🟡", "жовтий"],
+  green: ["🟢", "зелений"],
+};
+const WIDTH_LABEL = { thin: "тонка", mid: "середня", thick: "товста" };
+const CROP_ORDER = ["off", "trim", "square"];
+const CROP_LABEL = { off: "вимк.", trim: "по краях", square: "квадрат" };
 const FX_SPEEDS = [0.5, 1, 1.5, 2];
 const FX_STARTS = [0, 1, 2, 3, 5, 10];
-const FX_GRIDS = ["off", "2x2", "3x2", "2x3", "3x3", "4x4"];
-const FX_SHAPES = ["none", "circle", "rounded"];
-const SHAPE_LABEL = { none: "звичайна", circle: "коло", rounded: "заокруглена" };
+const FX_SCALES = [100, 75, 50];
 const nextOf = (arr, v) => arr[(arr.indexOf(v) + 1) % arr.length];
+const gridLabel = (g) => (g === "off" ? "вимк." : g.replace("x", "×"));
 
-function fxKeyboard(fx) {
+function fxText(code) {
+  if (code === "s") {
+    return (
+      "🎛 Ефекти наліпок\n\n" +
+      "Застосовуються до кожного нового файлу, який ти надсилаєш у набір наліпок.\n\n" +
+      "Картинки: обводка (колір і товщина), прибирання однотонного фону, обрізка (по краях чи квадрат), форма (коло, серце, зірка...), розмір картинки на наліпці.\n" +
+      "Нарізка: одну велику картинку чи відео розрізає на частини (формат N×M) і додає всі.\n" +
+      "Відео: швидкість, реверс, з якої секунди брати 3 секунди, зелений фон.\n\n" +
+      "Обводка, фон, обрізка, форма й розмір діють лише на картинки."
+    );
+  }
+  return (
+    "🎛 Ефекти емоджі\n\n" +
+    "Застосовуються до кожного нового файлу, який ти надсилаєш у набір емоджі.\n\n" +
+    "Картинки: обводка (колір і товщина), прибирання однотонного фону, автообрізка, форма (коло, серце, зірка...).\n" +
+    "Обрізка фото: одну велику картинку чи відео розрізає на частини (формат N×M) і додає всі.\n" +
+    "Відео: швидкість, реверс, з якої секунди брати 3 секунди, зелений фон.\n" +
+    "Силует: для адаптивних емоджі без прозорості, чи малюнок темний, чи світлий.\n\n" +
+    "Обводка, фон, обрізка й форма діють лише на картинки."
+  );
+}
+
+function fxKeyboard(fx, code) {
+  const isE = code === "e";
   const t = (v) => (v ? "✅" : "▫️");
+  const oc = COLOR_INFO[fx.outlineColor] || COLOR_INFO.white;
+  const cb = (key) => `fx:${code}:${key}`;
+  const rows = [
+    [
+      { text: `🖍 Обводка: ${fx.outline ? oc[0] + " " + oc[1] : "вимк."}`, callback_data: cb("outlinemenu") },
+      { text: `${t(fx.removeBg)} Прибрати фон`, callback_data: cb("removeBg") },
+    ],
+    [
+      { text: `✂️ ${isE ? "Автообрізка" : "Обрізка"}: ${CROP_LABEL[fx.crop]}`, callback_data: cb("crop") },
+      { text: `${SHAPE_ICON[fx.shape]} Форма: ${SHAPE_LABEL[fx.shape]}`, callback_data: cb("shapemenu") },
+    ],
+  ];
+  if (isE) {
+    rows.push([
+      { text: `✂️ Обрізка фото: ${gridLabel(fx.grid)}`, callback_data: cb("gridmenu") },
+      { text: `🎨 Силует: ${fx.invert ? "світлий малюнок" : "темний малюнок"}`, callback_data: cb("invert") },
+    ]);
+  } else {
+    rows.push([
+      { text: `📏 Розмір: ${fx.scale}%`, callback_data: cb("scale") },
+      { text: `🧩 Нарізка: ${gridLabel(fx.grid)}`, callback_data: cb("gridmenu") },
+    ]);
+  }
+  rows.push(
+    [
+      { text: `⏱ Швидкість: ${fx.speed}×`, callback_data: cb("speed") },
+      { text: `${t(fx.reverse)} Реверс`, callback_data: cb("reverse") },
+    ],
+    [
+      { text: `▶️ Початок відео: ${fx.start} с`, callback_data: cb("start") },
+      { text: `${t(fx.chroma)} Зелений фон`, callback_data: cb("chroma") },
+    ],
+    [
+      { text: "♻️ Скинути все", callback_data: cb("reset") },
+      { text: "✅ Готово", callback_data: cb("done") },
+    ]
+  );
+  return { inline_keyboard: rows };
+}
+
+function outlineKeyboard(fx, code) {
+  const names = Object.keys(COLOR_INFO);
+  const colorBtn = (n) => ({
+    text: `${COLOR_INFO[n][0]}${fx.outline && fx.outlineColor === n ? "✅" : ""}`,
+    callback_data: `fc:${code}:${n}`,
+  });
   return {
     inline_keyboard: [
+      names.slice(0, 4).map(colorBtn),
+      names.slice(4).map(colorBtn),
+      Object.keys(WIDTH_LABEL).map((w) => ({
+        text: `${fx.outlineWidth === w ? "✅ " : ""}${WIDTH_LABEL[w]}`,
+        callback_data: `fw:${code}:${w}`,
+      })),
       [
-        { text: `${t(fx.outline)} Біла обводка`, callback_data: "fx:outline" },
-        { text: `${t(fx.removeBg)} Прибрати фон`, callback_data: "fx:removeBg" },
-      ],
-      [
-        { text: `${t(fx.trim)} Автообрізка`, callback_data: "fx:trim" },
-        { text: `🔷 Форма: ${SHAPE_LABEL[fx.shape]}`, callback_data: "fx:shape" },
-      ],
-      [
-        { text: `⏱ Швидкість: ${fx.speed}×`, callback_data: "fx:speed" },
-        { text: `${t(fx.reverse)} Реверс`, callback_data: "fx:reverse" },
-      ],
-      [
-        { text: `▶️ Початок відео: ${fx.start} с`, callback_data: "fx:start" },
-        { text: `${t(fx.chroma)} Зелений фон`, callback_data: "fx:chroma" },
-      ],
-      [
-        {
-          text: `🧩 Нарізка: ${fx.grid === "off" ? "вимк." : fx.grid.replace("x", "×")}`,
-          callback_data: "fx:grid",
-        },
-        {
-          text: `🎨 Силует: ${fx.invert ? "світлий малюнок" : "темний малюнок"}`,
-          callback_data: "fx:invert",
-        },
-      ],
-      [
-        { text: "♻️ Скинути все", callback_data: "fx:reset" },
-        { text: "✅ Готово", callback_data: "fx:done" },
+        { text: "⛔ Без обводки", callback_data: `fc:${code}:off` },
+        { text: "⬅️ Назад", callback_data: `fb:${code}:main` },
       ],
     ],
   };
 }
 
-const FX_TEXT =
-  "🎛 Ефекти\n\n" +
-  "Вони застосовуються до кожного нового файлу, який ти надсилаєш у набір.\n\n" +
-  "Картинки: біла обводка, прибирання однотонного фону, автообрізка, форма (коло чи заокруглена).\n" +
-  "Відео: швидкість, реверс, з якої секунди брати 3 секунди, зелений фон (хромакей).\n" +
-  "Нарізка: одну велику картинку чи відео розрізає на частини (2×2, 3×3...) і додає всі в набір. У нарізці картинкові ефекти не діють.\n" +
-  "Силует: для адаптивних емоджі без прозорості, чи малюнок темний, чи світлий.";
-
-async function showFx(chatId, userId) {
-  const fx = fxOf(await getState(userId));
-  return send(chatId, FX_TEXT, fxKeyboard(fx));
+function shapeKeyboard(fx, code) {
+  const btn = (s) => ({
+    text: `${fx.shape === s ? "✅ " : ""}${SHAPE_ICON[s]} ${SHAPE_LABEL[s]}`,
+    callback_data: `fs:${code}:${s}`,
+  });
+  return {
+    inline_keyboard: [
+      [btn("none"), btn("rounded")],
+      [btn("circle"), btn("heart")],
+      [btn("star"), btn("diamond")],
+      [btn("hexagon")],
+      [{ text: "⬅️ Назад", callback_data: `fb:${code}:main` }],
+    ],
+  };
 }
 
-async function handleFx(cq, key) {
+function gridKeyboard(fx, code) {
+  const rows = [];
+  for (let r = 1; r <= 5; r++) {
+    const row = [];
+    for (let c = 1; c <= 5; c++) {
+      if (c === 1 && r === 1) {
+        row.push({ text: fx.grid === "off" ? "✅ ⛔" : "⛔", callback_data: `fg:${code}:off` });
+        continue;
+      }
+      const key = `${c}x${r}`;
+      row.push({
+        text: `${fx.grid === key ? "✅" : ""}${c}×${r}`,
+        callback_data: `fg:${code}:${key}`,
+      });
+    }
+    rows.push(row);
+  }
+  rows.push([{ text: "⬅️ Назад", callback_data: `fb:${code}:main` }]);
+  return { inline_keyboard: rows };
+}
+
+function fxView(page, fx, code) {
+  if (page === "outline") {
+    const oc = COLOR_INFO[fx.outlineColor] || COLOR_INFO.white;
+    return {
+      text:
+        "🖍 Обводка\n\nОбери колір (верхні два ряди) і товщину. Натискання кольору вмикає обводку.\n" +
+        `Зараз: ${fx.outline ? oc[0] + " " + oc[1] + ", " + WIDTH_LABEL[fx.outlineWidth] : "вимкнено"}.\n\n` +
+        "Кольори: ⚪ білий, ⚫ чорний, 🩷 рожевий, 🔵 синій, 🟣 фіолетовий, 🔴 червоний, 🟡 жовтий, 🟢 зелений.",
+      kb: outlineKeyboard(fx, code),
+    };
+  }
+  if (page === "shape") {
+    return {
+      text:
+        "🔷 Форма\n\nУ яку форму обрізати картинку. Для всіх форм, крім заокругленої, картинка спершу обрізається до квадрата по центру.\n" +
+        `Зараз: ${SHAPE_ICON[fx.shape]} ${SHAPE_LABEL[fx.shape]}.`,
+      kb: shapeKeyboard(fx, code),
+    };
+  }
+  if (page === "grid") {
+    return {
+      text:
+        `${code === "e" ? "✂️ Обрізка фото" : "🧩 Нарізка"}\n\n` +
+        "Обери формат N×M: N частин у ширину, M у висоту. Наприклад, 3×2 це 3 в ширину і 2 у висоту, разом 6 частин. " +
+        "Усі частини додаються в набір по черзі: зліва направо, зверху вниз.\n" +
+        "Для відео не більше 9 частин. У нарізці обводка, фон, форма й обрізка не діють.\n" +
+        `Зараз: ${gridLabel(fx.grid)}.\n\n⛔ вимикає нарізку.`,
+      kb: gridKeyboard(fx, code),
+    };
+  }
+  return { text: fxText(code), kb: fxKeyboard(fx, code) };
+}
+
+function fxSummary(fx, code) {
+  const on = [];
+  if (fx.outline) on.push(`обводка ${(COLOR_INFO[fx.outlineColor] || COLOR_INFO.white)[1]}`);
+  if (fx.removeBg) on.push("прибрати фон");
+  if (fx.crop !== "off") on.push(`обрізка: ${CROP_LABEL[fx.crop]}`);
+  if (fx.shape !== "none") on.push(`форма: ${SHAPE_LABEL[fx.shape]}`);
+  if (code === "s" && fx.scale !== 100) on.push(`розмір ${fx.scale}%`);
+  if (fx.speed !== 1) on.push(`швидкість ${fx.speed}×`);
+  if (fx.reverse) on.push("реверс");
+  if (fx.start) on.push(`початок з ${fx.start} с`);
+  if (fx.chroma) on.push("зелений фон");
+  if (fx.grid !== "off") on.push(`${code === "e" ? "обрізка фото" : "нарізка"} ${gridLabel(fx.grid)}`);
+  if (code === "e" && fx.invert) on.push("світлий силует");
+  return on;
+}
+
+// /effects: якщо зараз додаєш у набір, показуємо ефекти його типу, інакше питаємо
+async function showFxEntry(chatId, userId) {
+  const st = await getState(userId);
+  if (st.step === "ready" && st.kind) {
+    const code = st.kind === "emoji" ? "e" : "s";
+    return send(chatId, fxText(code), fxKeyboard(fxOf(st, st.kind), code));
+  }
+  return send(chatId, "Ефекти яких наборів налаштовуємо?", {
+    inline_keyboard: [
+      [{ text: "🎛 Ефекти наліпок", callback_data: "fx:s:menu" }],
+      [{ text: "🎛 Ефекти емоджі", callback_data: "fx:e:menu" }],
+    ],
+  });
+}
+
+async function handleFx(cq, a, code, key) {
   const chatId = cq.message.chat.id;
   const userId = cq.from.id;
   const messageId = cq.message.message_id;
 
-  if (key === "menu") return showFx(chatId, userId);
+  // Кнопка зі старого меню
+  if (code === "menu") return showFxEntry(chatId, userId);
+  const kind = KINDS[code];
+  if (!kind) return send(chatId, "Це старе меню ефектів. Відкрий /effects ще раз.");
 
-  if (key === "done") {
-    const fx = fxOf(await getState(userId));
-    const on = [];
-    if (fx.outline) on.push("обводка");
-    if (fx.removeBg) on.push("прибрати фон");
-    if (fx.trim) on.push("автообрізка");
-    if (fx.shape !== "none") on.push(`форма: ${SHAPE_LABEL[fx.shape]}`);
-    if (fx.speed !== 1) on.push(`швидкість ${fx.speed}×`);
-    if (fx.reverse) on.push("реверс");
-    if (fx.start) on.push(`початок з ${fx.start} с`);
-    if (fx.chroma) on.push("зелений фон");
-    if (fx.grid !== "off") on.push(`нарізка ${fx.grid.replace("x", "×")}`);
-    if (fx.invert) on.push("світлий силует");
+  const show = async (page) => {
+    const fx = fxOf(await getState(userId), kind);
+    const v = fxView(page, fx, code);
     return tg("editMessageText", {
       chat_id: chatId,
       message_id: messageId,
-      text:
-        "✅ Ефекти збережено.\n" +
-        (on.length ? `Зараз увімкнено: ${on.join(", ")}.` : "Зараз усі ефекти вимкнені.") +
-        "\nЗмінити: /effects",
+      text: v.text,
+      reply_markup: v.kb,
     });
+  };
+
+  if (a === "fb") return show("main");
+  if (a === "fx") {
+    if (key === "menu") return show("main");
+    if (key === "outlinemenu") return show("outline");
+    if (key === "shapemenu") return show("shape");
+    if (key === "gridmenu") return show("grid");
+    if (key === "done") {
+      const on = fxSummary(fxOf(await getState(userId), kind), code);
+      return tg("editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text:
+          `✅ Ефекти ${code === "e" ? "емоджі" : "наліпок"} збережено.\n` +
+          (on.length ? `Зараз увімкнено: ${on.join(", ")}.` : "Зараз усі ефекти вимкнені.") +
+          "\nЗмінити: /effects",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              code === "e"
+                ? { text: "➕ Створити емоджі", callback_data: "new:emoji" }
+                : { text: "➕ Створити стікер-пак", callback_data: "new:sticker" },
+            ],
+          ],
+        },
+      });
+    }
   }
 
-  const { opts, ok } = await patchOpts(userId, (o) => {
-    const cur = { ...FX_DEFAULT, ...(o.fx || {}) };
-    if (key === "reset") Object.assign(cur, FX_DEFAULT);
-    else if (key === "shape") cur.shape = nextOf(FX_SHAPES, cur.shape);
-    else if (key === "speed") cur.speed = nextOf(FX_SPEEDS, cur.speed);
-    else if (key === "start") cur.start = nextOf(FX_STARTS, cur.start);
-    else if (key === "grid") cur.grid = nextOf(FX_GRIDS, cur.grid);
-    else if (key in FX_DEFAULT && typeof FX_DEFAULT[key] === "boolean") cur[key] = !cur[key];
-    o.fx = cur;
+  const { ok } = await patchOpts(userId, (o) => {
+    const k = code === "e" ? "fxe" : "fxs";
+    const cur = { ...FX_DEFAULT, ...(o[k] || o.fx || {}) };
+    if (a === "fx") {
+      if (key === "reset") Object.assign(cur, FX_DEFAULT);
+      else if (key === "crop") cur.crop = nextOf(CROP_ORDER, cur.crop);
+      else if (key === "scale") cur.scale = nextOf(FX_SCALES, cur.scale);
+      else if (key === "speed") cur.speed = nextOf(FX_SPEEDS, cur.speed);
+      else if (key === "start") cur.start = nextOf(FX_STARTS, cur.start);
+      else if (["removeBg", "reverse", "chroma", "invert"].includes(key)) cur[key] = !cur[key];
+    } else if (a === "fc") {
+      if (key === "off") cur.outline = false;
+      else if (COLOR_INFO[key]) {
+        cur.outline = true;
+        cur.outlineColor = key;
+      }
+    } else if (a === "fw") {
+      if (WIDTH_LABEL[key]) {
+        cur.outline = true;
+        cur.outlineWidth = key;
+      }
+    } else if (a === "fs") {
+      if (SHAPE_LABEL[key]) cur.shape = key;
+    } else if (a === "fg") {
+      if (key === "off" || /^[1-5]x[1-5]$/.test(key)) cur.grid = key;
+    }
+    o[k] = cur;
     return o;
   });
-  await tg("editMessageReplyMarkup", {
-    chat_id: chatId,
-    message_id: messageId,
-    reply_markup: fxKeyboard({ ...FX_DEFAULT, ...opts.fx }),
-  });
+
+  // Після вибору кольору чи товщини лишаємось у підменю обводки, після форми й нарізки повертаємось
+  await show(a === "fc" || a === "fw" ? "outline" : "main");
   if (!ok) {
     await send(
       chatId,
       "⚠️ Не вдалося зберегти ефекти в базі. Потрібна колонка opts у таблиці users (SQL з інструкції). Поки що ефекти можуть «забуватись»."
     );
   }
+}
+
+// ---------- Меню: наліпки й емоджі ----------
+const KIND_MENUS = {
+  sticker: {
+    text: "🖼 Наліпки\n\nНалаштуй ефекти або одразу створи стікер-пак.",
+    kb: {
+      inline_keyboard: [
+        [{ text: "🎛 Ефекти наліпок", callback_data: "fx:s:menu" }],
+        [{ text: "➕ Створити стікер-пак", callback_data: "new:sticker" }],
+        [{ text: "⬅️ Назад", callback_data: "mn:main" }],
+      ],
+    },
+  },
+  emoji: {
+    text: "😀 Емоджі\n\nНалаштуй ефекти або створи набір емоджі: адаптивні міняють колір під текст, звичайні можуть бути будь-якими (картинки, відео, анімація).",
+    kb: {
+      inline_keyboard: [
+        [{ text: "🎛 Ефекти емоджі", callback_data: "fx:e:menu" }],
+        [{ text: "🎨 Створити адаптивні", callback_data: "t:emoji:adaptive" }],
+        [{ text: "😀 Створити звичайні", callback_data: "t:emoji:mixed" }],
+        [{ text: "⬅️ Назад", callback_data: "mn:main" }],
+      ],
+    },
+  },
+};
+
+async function handleMenu(cq, which) {
+  const chatId = cq.message.chat.id;
+  const messageId = cq.message.message_id;
+  const view = which === "main" ? { text: "Що створюємо?", kb: MAIN_MENU } : KIND_MENUS[which];
+  if (!view) return;
+  return tg("editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text: view.text,
+    reply_markup: view.kb,
+  });
 }
 
 // ---------- Інструменти для готових наборів ----------
@@ -2079,7 +2423,8 @@ async function handleCallback(cq) {
   if (a === "my") return showMyPacks(chatId, userId);
   if (a === "cl") return startClone(chatId, userId);
   if (a === "de") return skipDefEmoji(chatId, userId);
-  if (a === "fx") return handleFx(cq, kind);
+  if (["fx", "fc", "fw", "fs", "fg", "fb"].includes(a)) return handleFx(cq, a, kind, variant);
+  if (a === "mn") return handleMenu(cq, kind);
   if (a === "ex") return startExtract(chatId, userId);
   if (a === "mt") return moveTo(kind, chatId, userId);
   if (["pm", "pa", "pr", "px", "pd", "pdy", "pe", "po", "pt", "pk", "pv", "pb", "pdb", "pj", "pjc", "pja", "pjn"].includes(a)) {
@@ -2175,7 +2520,9 @@ async function handleUpdate(update) {
     }
     if (cmd === "/mypacks" || cmd === "/mysets") return showMyPacks(chatId, userId);
     if (cmd === "/clonepack") return startClone(chatId, userId);
-    if (cmd === "/effects") return showFx(chatId, userId);
+    if (cmd === "/effects") return showFxEntry(chatId, userId);
+    if (cmd === "/stickers") return send(chatId, KIND_MENUS.sticker.text, KIND_MENUS.sticker.kb);
+    if (cmd === "/emojis") return send(chatId, KIND_MENUS.emoji.text, KIND_MENUS.emoji.kb);
     if (cmd === "/extract") return startExtract(chatId, userId);
     if (cmd === "/setemoji") {
       const st0 = await getState(userId);
